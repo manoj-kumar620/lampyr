@@ -1,0 +1,262 @@
+// Approved 2026-12-24 (LMP-004).
+// Targets Prisma 7: the connection URL lives in prisma.config.ts.
+// Money is integer cents (USD). Timestamps are UTC.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+  importFileExtension = "ts" // lets plain Node scripts load the client
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---- Owner authentication (Better Auth core tables) ----
+
+enum Role {
+  NONE
+  OWNER
+}
+
+model User {
+  id            String    @id
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          Role      @default(NONE) // fail closed; never settable by the client
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  sessions      Session[]
+  accounts      Account[]
+
+  inventoryMovements InventoryMovement[]
+  statusEvents       OrderStatusEvent[]
+  orders             Order[]
+}
+
+model Session {
+  id        String   @id
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String? // hash only
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+// ---- Catalog and inventory ----
+
+enum Category {
+  TABLE
+  FLOOR
+  PENDANT
+  WALL
+}
+
+model Product {
+  id                  String   @id @default(cuid())
+  slug                String   @unique
+  sku                 String   @unique
+  name                String
+  description         String
+  category            Category
+  priceCents          Int
+  compareAtPriceCents Int?
+  images              String[]
+  published           Boolean  @default(false)
+  stockQuantity       Int      @default(0)
+  lowStockThreshold   Int      @default(3)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  orderItems OrderItem[]
+  movements  InventoryMovement[]
+
+  @@index([published, category])
+}
+
+enum MovementReason {
+  RESTOCK
+  ADJUSTMENT
+  RESERVATION
+  RELEASE
+}
+
+model InventoryMovement {
+  id        String         @id @default(cuid())
+  productId String
+  product   Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  delta     Int
+  reason    MovementReason
+  actorId   String? // null for system changes
+  actor     User?          @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  orderId   String?
+  order     Order?         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  createdAt DateTime       @default(now())
+
+  @@index([productId, createdAt])
+  @@index([orderId])
+}
+
+// ---- Orders, payments, delivery ----
+
+enum ShippingMethod {
+  STANDARD
+  EXPRESS
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum FulfillmentStatus {
+  UNFULFILLED
+  PROCESSING
+  SHIPPED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id                String    @id @default(cuid())
+  userId            String? // set only from the session, or by holding the order link
+  user              User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  reference         String    @unique // shown to customers, random
+  trackingTokenHash String    @unique
+  trackingExpiresAt DateTime? // set when delivered
+
+  email        String
+  fullName     String
+  phone        String?
+  addressLine1 String
+  addressLine2 String?
+  city         String
+  region       String
+  postalCode   String
+  country      String
+
+  currency       String         @default("USD")
+  shippingMethod ShippingMethod
+  subtotalCents  Int
+  shippingCents  Int
+  taxCents       Int            @default(0)
+  totalCents     Int
+
+  paymentStatus         PaymentStatus     @default(PENDING)
+  fulfillmentStatus     FulfillmentStatus @default(UNFULFILLED)
+  reservationReleasedAt DateTime? // makes stock release happen once
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items     OrderItem[]
+  payments  Payment[]
+  shipment  Shipment?
+  events    OrderStatusEvent[]
+  movements InventoryMovement[]
+
+  @@index([userId])
+  @@index([createdAt])
+  @@index([paymentStatus, fulfillmentStatus])
+}
+
+// Snapshot: unchanged when the catalog changes later.
+model OrderItem {
+  id             String  @id @default(cuid())
+  orderId        String
+  order          Order   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  productId      String
+  product        Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  productName    String
+  sku            String
+  unitPriceCents Int
+  quantity       Int
+
+  @@unique([orderId, productId])
+  @@index([productId])
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  orderId           String
+  order             Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  provider          String        @default("stripe")
+  checkoutSessionId String?       @unique
+  paymentIntentId   String?       @unique // needed for refunds
+  idempotencyKey    String        @unique
+  amountCents       Int
+  status            PaymentStatus @default(PENDING)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@index([orderId])
+}
+
+model Shipment {
+  id             String    @id @default(cuid())
+  orderId        String    @unique
+  order          Order     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  carrier        String
+  trackingNumber String
+  shippedAt      DateTime?
+  deliveredAt    DateTime?
+}
+
+model OrderStatusEvent {
+  id        String            @id @default(cuid())
+  orderId   String
+  order     Order             @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  status    FulfillmentStatus
+  note      String?
+  actorId   String?
+  actor     User?             @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt DateTime          @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+model WebhookEvent {
+  id          String   @id // Stripe event ID, so duplicates are rejected
+  type        String
+  processedAt DateTime @default(now())
+}
